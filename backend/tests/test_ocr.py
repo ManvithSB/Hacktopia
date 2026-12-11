@@ -11,6 +11,7 @@ NOTE: These tests REQUIRE the Tesseract binary to be installed on the system.
 import io
 import os
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -37,7 +38,10 @@ except Exception as exc:
     _skip_reason = f"Tesseract not available: {exc}"
 
 from fastapi.testclient import TestClient
-from backend.main import app
+from fastapi import HTTPException
+
+from backend.main import _read_upload_limited, app, rate_limiter
+from backend.protection import MAX_IMAGE_UPLOAD_BYTES
 
 client = TestClient(app)
 
@@ -106,6 +110,9 @@ def create_blank_image(fmt: str = "PNG", size=(200, 200)) -> bytes:
 @unittest.skipUnless(_tesseract_available, _skip_reason)
 class TestOCRPipeline(unittest.TestCase):
     """Tests that require a working Tesseract installation."""
+
+    def setUp(self):
+        rate_limiter.reset()
 
     # ------------------------------------------------------------------
     # 1. Real PNG with scam text → OCR → Message Shield signals
@@ -180,9 +187,12 @@ class TestOCRPipeline(unittest.TestCase):
         data = resp.json()
         # Must have signals AND corresponding reasons
         self.assertTrue(len(data["signals"]) > 0)
-        self.assertEqual(len(data["reasons"]), len(data["signals"]))
+        self.assertGreaterEqual(len(data["reasons"]), len(data["signals"]))
         # Coverage should indicate OCR path
         self.assertEqual(data["coverage"]["message"], "checked_via_ocr")
+        self.assertEqual(data["coverage"]["qr"], "unsupported")
+        self.assertEqual(data["risk_level"], "SUSPICIOUS")
+        self.assertTrue(any("QR" in reason for reason in data["reasons"]))
 
     # ------------------------------------------------------------------
     # 5. Multilingual explanations on OCR output
@@ -221,6 +231,9 @@ class TestOCRPipeline(unittest.TestCase):
 
 class TestOCRValidation(unittest.TestCase):
     """Validation tests that do NOT require Tesseract (format/size checks)."""
+
+    def setUp(self):
+        rate_limiter.reset()
 
     # ------------------------------------------------------------------
     # 7. Unsupported format → 400
@@ -264,6 +277,103 @@ class TestOCRValidation(unittest.TestCase):
             data={"language": "en"},
         )
         self.assertEqual(resp.status_code, 400)
+
+    def test_malformed_image_is_rejected_without_internal_details(self):
+        resp = client.post(
+            "/analyze/image",
+            files={"image": ("broken.png", b"not a PNG", "image/png")},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["detail"], "Image is malformed or unreadable.")
+
+    def test_oversized_image_read_is_bounded(self):
+        class FakeUpload:
+            requested_bytes = None
+
+            async def read(self, size):
+                self.requested_bytes = size
+                return b"x" * size
+
+        upload = FakeUpload()
+        with self.assertRaises(HTTPException) as context:
+            import asyncio
+
+            asyncio.run(_read_upload_limited(upload))
+        self.assertEqual(upload.requested_bytes, MAX_IMAGE_UPLOAD_BYTES + 1)
+        self.assertEqual(context.exception.status_code, 400)
+
+    def test_tesseract_timeout_returns_gateway_timeout(self):
+        image_bytes = create_image_with_text("test", fmt="PNG")
+        with patch(
+            "backend.engine.ocr.pytesseract.image_to_string",
+            side_effect=RuntimeError("Tesseract process timeout"),
+        ) as ocr_call:
+            resp = client.post(
+                "/analyze/image",
+                files={"image": ("test.png", image_bytes, "image/png")},
+            )
+
+        self.assertEqual(resp.status_code, 504)
+        self.assertEqual(resp.json()["detail"], "OCR processing timed out.")
+        self.assertEqual(ocr_call.call_args.kwargs["timeout"], 10)
+
+    def test_missing_tesseract_returns_service_unavailable(self):
+        import pytesseract
+
+        image_bytes = create_image_with_text("test", fmt="PNG")
+        with patch(
+            "backend.engine.ocr.pytesseract.image_to_string",
+            side_effect=pytesseract.TesseractNotFoundError(),
+        ):
+            resp = client.post(
+                "/analyze/image",
+                files={"image": ("test.png", image_bytes, "image/png")},
+            )
+
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(
+            resp.json()["detail"],
+            "OCR service is temporarily unavailable.",
+        )
+
+    def test_internal_ocr_error_is_sanitized(self):
+        image_bytes = create_image_with_text("test", fmt="PNG")
+        with patch(
+            "backend.engine.ocr.pytesseract.image_to_string",
+            side_effect=RuntimeError("private internal detail"),
+        ):
+            resp = client.post(
+                "/analyze/image",
+                files={"image": ("test.png", image_bytes, "image/png")},
+            )
+
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.json()["detail"], "OCR processing failed.")
+        self.assertNotIn("private internal detail", resp.text)
+
+    def test_large_dimensions_are_rejected_before_decode(self):
+        class HugeImage:
+            format = "PNG"
+            width = 10_001
+            height = 10_001
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        huge_image = HugeImage()
+        with patch("backend.engine.ocr.Image.open", return_value=huge_image):
+            resp = client.post(
+                "/analyze/image",
+                files={"image": ("huge.png", b"header", "image/png")},
+            )
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(
+            resp.json()["detail"],
+            "Image dimensions exceed the supported limits.",
+        )
+        self.assertTrue(huge_image.closed)
 
 
 if __name__ == "__main__":

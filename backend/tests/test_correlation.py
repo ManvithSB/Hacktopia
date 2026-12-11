@@ -30,7 +30,7 @@ class TestCorrelation(unittest.TestCase):
         self.assertIn("amount_mismatch", signals)
         self.assertIn("payee_mismatch", signals)
         self.assertIn("payment_context_mismatch", signals)
-        self.assertGreater(result["correlation_score"], 40) # 20+25+10 = 55
+        self.assertEqual(result["correlation_score"], 55)  # 20 + 25 + 10
 
     def test_missing_message_amount(self):
         msg = "Please pay your electricity bill immediately."

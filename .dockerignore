@@ -1,0 +1,12 @@
+.git
+.venv
+**/__pycache__
+.pytest_cache
+graphify-out
+apps
+frontend
+backend/tests
+backend/.pytest_cache
+*.py[cod]
+.env
+.env.*

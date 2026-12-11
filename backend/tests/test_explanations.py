@@ -19,19 +19,36 @@ class TestExplanations(unittest.TestCase):
         reason = get_reason("urgent_language", "kn")
         self.assertEqual(reason, "ಈ ಸಂದೇಶವು ತ್ವರಿತವಾಗಿ ಕ್ರಮ ಕೈಗೊಳ್ಳುವಂತೆ ಒತ್ತಡ ಹೇರುತ್ತದೆ.")
 
-    def test_all_12_signals_have_translations(self):
+    def test_all_detector_signals_have_translations(self):
         from backend.engine.explanations import TRANSLATIONS
+        from backend.engine.message_shield import SIGNAL_PATTERNS
         signals = [
             "urgent_language", "account_threat", "kyc_pressure", "impersonation", 
             "credential_request", "payment_pressure", "suspicious_intent", 
             "lottery_prize_scam", "refund_reward_scam", "amount_mismatch", 
-            "payee_mismatch", "payment_context_mismatch"
+            "payee_mismatch", "payment_context_mismatch",
+            *SIGNAL_PATTERNS.keys(), "no_known_indicators"
         ]
         for sig in signals:
             self.assertIn(sig, TRANSLATIONS)
             self.assertIn("en", TRANSLATIONS[sig])
             self.assertIn("hi", TRANSLATIONS[sig])
             self.assertIn("kn", TRANSLATIONS[sig])
+
+    def test_unassessed_evidence_explanations_are_localized(self):
+        from backend.engine.explanations import TRANSLATIONS
+        reason_codes = [
+            "evidence_message_insufficient",
+            "evidence_url_not_evaluated",
+            "evidence_qr_not_evaluated",
+            "evidence_payment_insufficient",
+            "evidence_image_qr_not_evaluated"
+        ]
+        for code in reason_codes:
+            self.assertIn(code, TRANSLATIONS)
+            for language in ("en", "hi", "kn"):
+                with self.subTest(code=code, language=language):
+                    self.assertTrue(get_reason(code, language))
 
     def test_unsupported_language_fallback(self):
         reason = get_reason("urgent_language", "fr")
@@ -70,6 +87,22 @@ class TestExplanations(unittest.TestCase):
         data = response.json()
         reasons = data["reasons"]
         self.assertIn("ಈ ಸಂದೇಶವು ತ್ವರಿತವಾಗಿ ಕ್ರಮ ಕೈಗೊಳ್ಳುವಂತೆ ಒತ್ತಡ ಹೇರುತ್ತದೆ.", reasons)
+
+    def test_api_localizes_unassessed_evidence(self):
+        response = self.client.post(
+            "/analyze",
+            json={"url": "https://example.com", "language": "kn"}
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["risk_level"], "SAFE")
+        self.assertEqual(data["recommendation"], "VERIFY")
+        self.assertEqual(data["assessment_status"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(data["score"], 0)
+        self.assertIn(
+            get_reason("evidence_url_not_evaluated", "kn"),
+            data["reasons"]
+        )
 
 if __name__ == "__main__":
     unittest.main()

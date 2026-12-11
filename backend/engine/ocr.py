@@ -9,11 +9,14 @@ Requirements:
 """
 
 import io
+import os
+import warnings
 from typing import Optional
 
 import pytesseract
-from PIL import Image
-import os
+from PIL import Image, UnidentifiedImageError
+
+from backend.protection import MAX_IMAGE_UPLOAD_BYTES
 
 # Configure Tesseract path for Windows if not in PATH
 if os.name == 'nt':
@@ -35,23 +38,74 @@ SUPPORTED_TYPES = {
     "image/webp": "WEBP",
 }
 
-MAX_SIZE = 10 * 1024 * 1024  # 10 MB
+MAX_SIZE = MAX_IMAGE_UPLOAD_BYTES
+MAX_IMAGE_WIDTH = 10_000
+MAX_IMAGE_HEIGHT = 10_000
+MAX_IMAGE_PIXELS = 20_000_000
+OCR_TIMEOUT_SECONDS = 10
+SUPPORTED_FORMATS = {"PNG", "JPEG", "WEBP"}
+
+
+class TesseractUnavailableError(RuntimeError):
+    pass
+
+
+class OCRTimeoutError(TimeoutError):
+    pass
+
+
+class OCRProcessingError(RuntimeError):
+    pass
+
+
+class OCRBusyError(RuntimeError):
+    pass
 
 
 def _load_image(image_bytes: bytes) -> Image.Image:
-    """Load image from bytes while enforcing size limit.
-
-    Raises ValueError if the image is too large or cannot be opened.
-    """
-    if len(image_bytes) > MAX_SIZE:
+    if len(image_bytes) > MAX_IMAGE_UPLOAD_BYTES:
         raise ValueError("Image is too large. Maximum allowed size is 10 MB.")
+
     try:
-        img = Image.open(io.BytesIO(image_bytes))
-        # Force load so corrupt images fail here, not later
-        img.load()
-        return img
-    except Exception as e:
-        raise ValueError(f"Unable to open image: {e}")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            img = Image.open(io.BytesIO(image_bytes))
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        SyntaxError,
+        UnidentifiedImageError,
+        ValueError,
+    ):
+        raise ValueError("Image is malformed or unreadable.") from None
+
+    if img.format not in SUPPORTED_FORMATS:
+        img.close()
+        raise ValueError("Unsupported image format.")
+    if (
+        img.width > MAX_IMAGE_WIDTH
+        or img.height > MAX_IMAGE_HEIGHT
+        or img.width * img.height > MAX_IMAGE_PIXELS
+    ):
+        img.close()
+        raise ValueError("Image dimensions exceed the supported limits.")
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            img.load()
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        SyntaxError,
+        ValueError,
+    ):
+        img.close()
+        raise ValueError("Image is malformed or unreadable.") from None
+
+    return img
 
 
 def extract_text_from_image(image_bytes: bytes, language: Optional[str] = "en") -> str:
@@ -70,19 +124,28 @@ def extract_text_from_image(image_bytes: bytes, language: Optional[str] = "en") 
         RuntimeError: If the Tesseract binary is not installed or not found.
     """
     img = _load_image(image_bytes)
-
-    # Convert to RGB if necessary (e.g. RGBA PNGs, palette modes)
-    if img.mode not in ("RGB", "L"):
-        img = img.convert("RGB")
-
+    ocr_image = None
     try:
-        raw_text = pytesseract.image_to_string(img)
-    except pytesseract.TesseractNotFoundError:
-        raise RuntimeError(
-            "Tesseract OCR engine is not installed or not found on PATH. "
-            "Install it from: https://github.com/UB-Mannheim/tesseract/wiki "
-            "and ensure tesseract.exe is on your system PATH."
+        try:
+            ocr_image = img if img.mode in ("RGB", "L") else img.convert("RGB")
+        except (OSError, ValueError):
+            raise ValueError("Image is malformed or unreadable.") from None
+        raw_text = pytesseract.image_to_string(
+            ocr_image,
+            timeout=OCR_TIMEOUT_SECONDS,
         )
+    except pytesseract.TesseractNotFoundError:
+        raise TesseractUnavailableError(
+            "Tesseract OCR engine is unavailable."
+        ) from None
+    except RuntimeError as exc:
+        if "timeout" in str(exc).casefold():
+            raise OCRTimeoutError("OCR processing timed out.") from None
+        raise OCRProcessingError("OCR processing failed.") from None
+    finally:
+        if ocr_image is not None and ocr_image is not img:
+            ocr_image.close()
+        img.close()
 
     text = raw_text.strip()
     if not text:
